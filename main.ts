@@ -282,7 +282,9 @@ function branchCell(p, g) {
   return best;
 }
 
-function dfs(p, start, ctx) {
+// marg guides value order (BP-preferred first); may be stale deeper in the
+// search, which only affects ordering, not correctness.
+function dfs(p, start, ctx, marg) {
   const stack = [start.slice()];
   let used = 0;
   while (stack.length) {
@@ -290,13 +292,15 @@ function dfs(p, start, ctx) {
     const before = ctx.work;
     const st = propagate(p, g, ctx);
     used += ctx.work - before;
-    if (used > 200000 || ctx.work > ctx.budget) return null;
+    if (used > 40000 || ctx.work > ctx.budget) return null;
     if (st === 1) return g;
     if (st === -1) continue;
     const cell = branchCell(p, g);
     if (cell < 0) continue;
-    const g2 = g.slice(); g2[cell] = E; stack.push(g2);
-    const g1 = g.slice(); g1[cell] = F; stack.push(g1);
+    const pref = marg && marg[cell] > 0.5 ? F : marg && marg[cell] < 0.5 ? E : F;
+    const other = pref === F ? E : F;
+    const g2 = g.slice(); g2[cell] = other; stack.push(g2);
+    const g1 = g.slice(); g1[cell] = pref; stack.push(g1);
   }
   return null;
 }
@@ -327,6 +331,43 @@ function solvePuzzle(p, ctx) {
     }
     return -1;
   }
+  // Is `cell` undecidable (both values contradict by line solving) under the
+  // decision prefix decisions[0..k]? Monotone in k: adding decisions can only
+  // remove placements, so a cell undecidable under a prefix stays undecidable
+  // under any longer prefix. Used to binary-search the culprit decision.
+  function prefixBad(k, cell) {
+    g = base.slice();
+    for (let j = 0; j <= k; j++) g[decisions[j].cell] = decisions[j].value;
+    const saved = g.slice();
+    g[cell] = F;
+    let s = propagate(p, g, ctx);
+    if (s !== -1) { g.set(saved); return false; }
+    g.set(saved);
+    g[cell] = E;
+    s = propagate(p, g, ctx);
+    g.set(saved);
+    return s === -1;
+  }
+  // Conflict-directed backjump: find the first decision that made `cell`
+  // undecidable, flip it, drop everything after it. ~log2(n) prefix tests.
+  function backjump(cell) {
+    const n = decisions.length;
+    let lo = 0, hi = n - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (prefixBad(mid, cell)) hi = mid; else lo = mid + 1;
+    }
+    const culprit = decisions[lo];
+    const flip = culprit.value === F ? E : F;
+    decisions.length = lo;
+    decisions.push({ cell: culprit.cell, value: flip });
+    g = base.slice();
+    for (const dd of decisions) g[dd.cell] = dd.value;
+    const s = propagate(p, g, ctx);
+    if (s === 1) return 1;
+    if (s === 0) return 0;
+    return -1;
+  }
   for (let iter = 0; iter < 2000; iter++) {
     if (ctx.work > ctx.budget) break;
     const s0 = propagate(p, g, ctx);
@@ -352,6 +393,17 @@ function solvePuzzle(p, ctx) {
     for (let i = 0; i < g.length; i++) if (g[i] === U) cands.push(i);
     cands.sort((a, b) => Math.abs(marg[b] - 0.5) - Math.abs(marg[a] - 0.5) || a - b);
     const best = cands[0];
+    const bestD = Math.abs(marg[best] - 0.5);
+    // Endgame: BP says nothing (all marginals ~0.5) and few cells remain.
+    // Stop guessing coin flips; hand the rest to DFS, a proper search.
+    if (unk <= 40 && bestD < 0.05) {
+      const solved = dfs(p, g, ctx, marg);
+      if (solved) return solved;
+      const b = backtrack();
+      if (b === 1) return g;
+      if (b === -1) return null;
+      continue;
+    }
     const confident = [];
     for (const i of cands) { if (Math.abs(marg[i] - 0.5) >= 0.48) confident.push(i); if (confident.length >= 512) break; }
     let batch = confident;
@@ -393,30 +445,14 @@ function solvePuzzle(p, ctx) {
       if (poisonedCell >= 0) break;
     }
     if (poisonedCell >= 0) {
-      // Tight backtrack loop: undo decisions (propagate only, no BP) until the
-      // poisoned cell is decidable one way. Each cycle is ~1-3 propagates,
-      // not a full BP round, so a poison tens of decisions deep stays cheap.
-      // Capped: if the poison is deeper than this, the puzzle is abandoned
-      // rather than burning the whole budget (and wall time) on it.
-      let resolved = false;
-      let cycles = 0;
-      while (decisions.length > 0 && cycles < 40) {
-        cycles++;
-        if (ctx.work > ctx.budget) break;
-        const b = backtrack();
-        if (b === 1) return g;
-        if (b === -1) return null;
-        const saved2 = g.slice(), nDec2 = decisions.length;
-        for (const v of [F, E]) {
-          g[poisonedCell] = v; decisions.push({ cell: poisonedCell, value: v });
-          const s = propagate(p, g, ctx);
-          if (s === 1) return g;
-          if (s === 0) { resolved = true; break; }
-          decisions.pop(); g.set(saved2); decisions.length = nDec2;
-        }
-        if (resolved) break;
+      if (decisions.length === 0 || ctx.work > ctx.budget - 30000) return null;
+      const b = backjump(poisonedCell);
+      if (b === 1) return g;
+      if (b === -1) {
+        const b2 = backtrack();
+        if (b2 === 1) return g;
+        if (b2 === -1) return null;
       }
-      if (!resolved) return null;
       continue;
     }
     if (fixed > 0) continue;
@@ -424,7 +460,7 @@ function solvePuzzle(p, ctx) {
     const v = marg[best] > 0.5 ? F : E;
     g[best] = v; decisions.push({ cell: best, value: v });
   }
-  return dfs(p, g, ctx);
+  return dfs(p, g, ctx, null);
 }
 
 // ---------- main ----------
