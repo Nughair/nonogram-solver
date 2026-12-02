@@ -373,16 +373,21 @@ function solvePuzzle(p, ctx) {
       for (const i of chunk) {
         if (ctx.work > ctx.budget) break outer;
         const v = marg[i] > 0.5 ? F : E;
+        // propagate() is not transactional: on contradiction it leaves partial
+        // deductions in g, so snapshot before each trial value.
+        const saved1 = g.slice();
+        const nDec1 = decisions.length;
         g[i] = v; decisions.push({ cell: i, value: v });
         s = propagate(p, g, ctx);
         if (s === 1) return g;
         if (s === 0) { fixed++; continue; }
-        decisions.pop();
+        g.set(saved1); decisions.length = nDec1;
         g[i] = v === F ? E : F; decisions.push({ cell: i, value: g[i] });
         s = propagate(p, g, ctx);
         if (s === 1) return g;
         if (s === 0) { fixed++; continue; }
-        decisions.pop(); g[i] = U; poisonedCell = i;
+        g.set(saved1); decisions.length = nDec1;
+        poisonedCell = i;
         break;
       }
       if (poisonedCell >= 0) break;
@@ -391,8 +396,12 @@ function solvePuzzle(p, ctx) {
       // Tight backtrack loop: undo decisions (propagate only, no BP) until the
       // poisoned cell is decidable one way. Each cycle is ~1-3 propagates,
       // not a full BP round, so a poison tens of decisions deep stays cheap.
+      // Capped: if the poison is deeper than this, the puzzle is abandoned
+      // rather than burning the whole budget (and wall time) on it.
       let resolved = false;
-      while (decisions.length > 0) {
+      let cycles = 0;
+      while (decisions.length > 0 && cycles < 40) {
+        cycles++;
         if (ctx.work > ctx.budget) break;
         const b = backtrack();
         if (b === 1) return g;
