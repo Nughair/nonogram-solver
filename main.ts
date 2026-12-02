@@ -405,10 +405,10 @@ function solvePuzzle(p, ctx) {
       continue;
     }
     const confident = [];
-    for (const i of cands) { if (Math.abs(marg[i] - 0.5) >= 0.48) confident.push(i); if (confident.length >= 512) break; }
+    for (const i of cands) { if (Math.abs(marg[i] - 0.5) >= 0.48) confident.push(i); if (confident.length >= 64) break; }
     let batch = confident;
     if (!batch.length) {
-      for (const i of cands) { if (Math.abs(marg[i] - 0.5) >= 0.25) batch.push(i); if (batch.length >= 512) break; }
+      for (const i of cands) { if (Math.abs(marg[i] - 0.5) >= 0.25) batch.push(i); if (batch.length >= 16) break; }
     }
     if (!batch.length) batch = [best];
     let fixed = 0, poisonedCell = -1;
@@ -448,11 +448,10 @@ function solvePuzzle(p, ctx) {
       if (decisions.length === 0 || ctx.work > ctx.budget - 30000) return null;
       const b = backjump(poisonedCell);
       if (b === 1) return g;
-      if (b === -1) {
-        const b2 = backtrack();
-        if (b2 === 1) return g;
-        if (b2 === -1) return null;
-      }
+      // b === -1: flipped culprit also contradicts; the prefix itself is bad.
+      // Do NOT backtrack() here: it would flip the culprit back and re-create
+      // the identical poisoned state (infinite loop). Just continue: the next
+      // round re-runs BP on the shortened prefix.
       continue;
     }
     if (fixed > 0) continue;
