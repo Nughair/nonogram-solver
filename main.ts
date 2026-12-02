@@ -75,8 +75,8 @@ function exactLine(st, known, out, fwd, bwd) {
 // msg: Float64Array of per-cell log-odds from the perpendicular direction (0 = none).
 // out: Float64Array of P(cell filled). Rows of alpha/beta are normalized to sum 1, so the
 // common scale cancels in the filled/empty ratio. Returns false on contradiction.
-function margLine(st, known, msg, out, al, be) {
-  const L = known.length, S = st.S, nE = st.nE, nF = st.nF;
+function margLine(st, known, msg, out, al, be, L) {
+  const S = st.S, nE = st.nE, nF = st.nF;
   al.fill(0); be.fill(0);
   al[0] = 1;
   for (let i = 0; i < L; i++) {
@@ -223,7 +223,7 @@ function bp(p, g, ctx, iters) {
       if (!unk) continue;
       ctx.work++;
       if (ctx.work > ctx.budget) return null;
-      if (!margLine(p.rSt[y], s.known, s.msg, s.mOut, s.rAl[y], s.rBe[y])) return null;
+      if (!margLine(p.rSt[y], s.known, s.msg, s.mOut, s.rAl[y], s.rBe[y], W)) return null;
       for (let x = 0; x < W; x++) {
         if (g[y * W + x] !== U) continue;
         let pr = s.mOut[x]; if (pr < 1e-9) pr = 1e-9; else if (pr > 1 - 1e-9) pr = 1 - 1e-9;
@@ -240,7 +240,7 @@ function bp(p, g, ctx, iters) {
       if (!unk) continue;
       ctx.work++;
       if (ctx.work > ctx.budget) return null;
-      if (!margLine(p.cSt[x], s.known, s.msg, s.mOut, s.cAl[x], s.cBe[x])) return null;
+      if (!margLine(p.cSt[x], s.known, s.msg, s.mOut, s.cAl[x], s.cBe[x], H)) return null;
       for (let y = 0; y < H; y++) {
         if (g[y * W + x] !== U) continue;
         let pr = s.mOut[y]; if (pr < 1e-9) pr = 1e-9; else if (pr > 1 - 1e-9) pr = 1 - 1e-9;
@@ -259,7 +259,7 @@ function bp(p, g, ctx, iters) {
     if (!unk) { for (let x = 0; x < W; x++) marg[y * W + x] = g[y * W + x] === F ? 1 : 0; continue; }
     ctx.work++;
     if (ctx.work > ctx.budget) return null;
-    if (!margLine(p.rSt[y], s.known, s.msg, s.mOut, s.rAl[y], s.rBe[y])) return null;
+    if (!margLine(p.rSt[y], s.known, s.msg, s.mOut, s.rAl[y], s.rBe[y], W)) return null;
     for (let x = 0; x < W; x++) marg[y * W + x] = g[y * W + x] === F ? 1 : g[y * W + x] === E ? 0 : s.mOut[x];
   }
   return marg;
@@ -302,66 +302,130 @@ function dfs(p, start, ctx) {
 }
 
 // ---------- per-puzzle driver ----------
+// BP-guided decimation with verified chunked fixing and chronological backtracking.
+// Every guessed cell is a recorded decision; on contradiction the most recent
+// decision is flipped (replaying the prefix from the base grid), so a wrong guess
+// anywhere is eventually undone. Budgets are work counts, never the clock.
 function solvePuzzle(p, ctx) {
   const { W, H } = p;
-  const g = new Int8Array(W * H);
-  let st = propagate(p, g, ctx);
-  if (st === 1) return g;
+  const base = new Int8Array(W * H);
+  let st = propagate(p, base, ctx);
+  if (st === 1) return base;
   if (st === -1) return null;
-  for (let round = 0; round < 120; round++) {
-    const marg = bp(p, g, ctx, 10);
-    if (!marg) break;
-    let best = -1, bestD = -1;
-    const batch = [];
-    for (let i = 0; i < g.length; i++) {
-      if (g[i] !== U) continue;
-      const d = Math.abs(marg[i] - 0.5);
-      if (d > bestD) { bestD = d; best = i; }
-      if (marg[i] >= 0.98 || marg[i] <= 0.02) batch.push(i);
+  const decisions = [];
+  let g = base.slice();
+  function backtrack() {
+    while (decisions.length > 0) {
+      const d = decisions.pop();
+      const flip = d.value === F ? E : F;
+      g = base.slice();
+      for (const dd of decisions) g[dd.cell] = dd.value;
+      g[d.cell] = flip;
+      const s = propagate(p, g, ctx);
+      if (s === 1) return 1;
+      if (s === 0) { decisions.push({ cell: d.cell, value: flip }); return 0; }
     }
-    if (best < 0) return verify(p, g) ? g : null;
-    if (bestD < 0.02) break;
-    let fixed;
-    if (batch.length > 0) {
-      batch.sort((a, b) => Math.abs(marg[b] - 0.5) - Math.abs(marg[a] - 0.5) || a - b);
-      fixed = batch.slice(0, 2000);
-    } else fixed = [best];
-    const saved = g.slice();
-    for (const i of fixed) g[i] = marg[i] > 0.5 ? F : E;
-    st = propagate(p, g, ctx);
-    if (st === 1) return g;
-    if (st === -1) {
-      g.set(saved);
-      const v = marg[best] > 0.5 ? F : E;
-      g[best] = v;
-      st = propagate(p, g, ctx);
-      if (st === 1) return g;
-      if (st === -1) {
-        g.set(saved);
-        g[best] = v === F ? E : F;
-        st = propagate(p, g, ctx);
-        if (st === 1) return g;
-        if (st === -1) { g.set(saved); break; }
-      }
-    }
-    if (st === 0) {
-      let unk = false;
-      for (let i = 0; i < g.length; i++) if (g[i] === U) { unk = true; break; }
-      if (!unk) return verify(p, g) ? g : null;
-    }
+    return -1;
   }
-  const solved = dfs(p, g, ctx);
-  return solved;
+  for (let iter = 0; iter < 2000; iter++) {
+    if (ctx.work > ctx.budget) break;
+    const s0 = propagate(p, g, ctx);
+    if (s0 === 1) return g;
+    if (s0 === -1) {
+      const b = backtrack();
+      if (b === 1) return g;
+      if (b === -1) return null;
+      continue;
+    }
+    let unk = 0;
+    for (let i = 0; i < g.length; i++) if (g[i] === U) unk++;
+    if (unk === 0) return verify(p, g) ? g : null;
+    const marg = bp(p, g, ctx, 10);
+    if (!marg) {
+      if (ctx.work > ctx.budget) break;
+      const b = backtrack();
+      if (b === 1) return g;
+      if (b === -1) return null;
+      continue;
+    }
+    const cands = [];
+    for (let i = 0; i < g.length; i++) if (g[i] === U) cands.push(i);
+    cands.sort((a, b) => Math.abs(marg[b] - 0.5) - Math.abs(marg[a] - 0.5) || a - b);
+    const best = cands[0];
+    const confident = [];
+    for (const i of cands) { if (Math.abs(marg[i] - 0.5) >= 0.48) confident.push(i); if (confident.length >= 512) break; }
+    let batch = confident;
+    if (!batch.length) {
+      for (const i of cands) { if (Math.abs(marg[i] - 0.5) >= 0.25) batch.push(i); if (batch.length >= 512) break; }
+    }
+    if (!batch.length) batch = [best];
+    let fixed = 0, poisonedCell = -1;
+    outer:
+    for (let ci = 0; ci < batch.length; ci += 32) {
+      const chunk = batch.slice(ci, ci + 32);
+      const saved = g.slice();
+      const nDec = decisions.length;
+      for (const i of chunk) { const v = marg[i] > 0.5 ? F : E; g[i] = v; decisions.push({ cell: i, value: v }); }
+      let s = propagate(p, g, ctx);
+      if (s === 1) return g;
+      if (s === 0) { fixed += chunk.length; continue; }
+      g.set(saved); decisions.length = nDec;
+      for (const i of chunk) {
+        if (ctx.work > ctx.budget) break outer;
+        const v = marg[i] > 0.5 ? F : E;
+        g[i] = v; decisions.push({ cell: i, value: v });
+        s = propagate(p, g, ctx);
+        if (s === 1) return g;
+        if (s === 0) { fixed++; continue; }
+        decisions.pop();
+        g[i] = v === F ? E : F; decisions.push({ cell: i, value: g[i] });
+        s = propagate(p, g, ctx);
+        if (s === 1) return g;
+        if (s === 0) { fixed++; continue; }
+        decisions.pop(); g[i] = U; poisonedCell = i;
+        break;
+      }
+      if (poisonedCell >= 0) break;
+    }
+    if (poisonedCell >= 0) {
+      // Tight backtrack loop: undo decisions (propagate only, no BP) until the
+      // poisoned cell is decidable one way. Each cycle is ~1-3 propagates,
+      // not a full BP round, so a poison tens of decisions deep stays cheap.
+      let resolved = false;
+      while (decisions.length > 0) {
+        if (ctx.work > ctx.budget) break;
+        const b = backtrack();
+        if (b === 1) return g;
+        if (b === -1) return null;
+        const saved2 = g.slice(), nDec2 = decisions.length;
+        for (const v of [F, E]) {
+          g[poisonedCell] = v; decisions.push({ cell: poisonedCell, value: v });
+          const s = propagate(p, g, ctx);
+          if (s === 1) return g;
+          if (s === 0) { resolved = true; break; }
+          decisions.pop(); g.set(saved2); decisions.length = nDec2;
+        }
+        if (resolved) break;
+      }
+      if (!resolved) return null;
+      continue;
+    }
+    if (fixed > 0) continue;
+    if (ctx.work > ctx.budget) break;
+    const v = marg[best] > 0.5 ? F : E;
+    g[best] = v; decisions.push({ cell: best, value: v });
+  }
+  return dfs(p, g, ctx);
 }
 
 // ---------- main ----------
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 let globalWork = 0;
-const GLOBAL_BUDGET = 350000;
+const GLOBAL_BUDGET = 900000;
 for (const id of readdirSync(I).sort()) {
   const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const ctx = { work: 0, budget: 60000 };
+  const ctx = { work: 0, budget: 200000 };
   let g = null;
   if (globalWork < GLOBAL_BUDGET) {
     g = solvePuzzle(p, ctx);
